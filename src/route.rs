@@ -1,5 +1,8 @@
 use crate::package::{asset, field};
-use anyhow::{Context, Result, bail, ensure};
+use crate::upstream::{
+    binding, codex_proxy_network::NetworkOptions, codex_proxy_subscription_parser::native,
+};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -9,6 +12,8 @@ use std::{
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct Route {
+    #[serde(default)]
+    network: NetworkOptions,
     entry: String,
     nodes: Vec<Value>,
     groups: Vec<Value>,
@@ -58,34 +63,7 @@ impl Graph {
             .context("missing route dependency")?;
         let kind = field(&v, "type")?.to_owned();
         if group {
-            ensure!(matches!(
-                kind.as_str(),
-                "select" | "fallback" | "url-test" | "load-balance"
-            ));
-            for key in v.as_object().unwrap().keys() {
-                ensure!(
-                    matches!(
-                        key.as_str(),
-                        "type"
-                            | "name"
-                            | "proxies"
-                            | "url"
-                            | "interval"
-                            | "tolerance"
-                            | "timeout"
-                            | "lazy"
-                            | "strategy"
-                            | "disable-udp"
-                            | "max-failed-times"
-                            | "expected-status"
-                            | "default-selected"
-                            | "empty-fallback"
-                            | "hidden"
-                            | "icon"
-                    ),
-                    "unsupported group option"
-                );
-            }
+            binding::validate_native_group(&v, true).map_err(anyhow::Error::msg)?;
             let mut children: Vec<String> = serde_json::from_value(v["proxies"].clone())?;
             ensure!(!children.is_empty());
             if kind == "select"
@@ -106,22 +84,7 @@ impl Graph {
             v["empty-fallback"] = json!("REJECT");
             out.groups.push(v);
         } else {
-            ensure!(matches!(
-                kind.as_str(),
-                "ss" | "ssr"
-                    | "vmess"
-                    | "vless"
-                    | "trojan"
-                    | "socks5"
-                    | "http"
-                    | "hysteria"
-                    | "hysteria2"
-                    | "tuic"
-                    | "snell"
-                    | "anytls"
-                    | "wireguard"
-                    | "mieru"
-            ));
+            binding::validate_native_proxy(&v).map_err(anyhow::Error::msg)?;
             field(&v, "server")?;
             ensure!(v["port"].as_u64().is_some_and(|p| (1..=65535).contains(&p)));
             for k in v.as_object().unwrap().keys() {
@@ -146,6 +109,7 @@ impl Graph {
     }
     fn finish(mut self, entry: &str) -> Result<Route> {
         let mut out = Route {
+            network: Default::default(),
             entry: entry.into(),
             nodes: vec![],
             groups: vec![],
@@ -186,17 +150,16 @@ impl Route {
         let items = b["outbounds"].as_array().context("no outbounds")?;
         if b["version"] == 3 {
             ensure!(items.len() == 1);
-            let o = &items[0];
-            ensure!(o["type"] == "mihomo-profile");
-            let p = if let Some(id) = o["profileId"].as_str() {
-                serde_json::from_slice(&asset(root, id)?)?
-            } else {
-                o["profile"].clone()
-            };
-            let t = &o["target"];
+            let mut o = items[0].clone();
+            o["profile"] = serde_json::from_slice(&asset(root, field(&o, "profileId")?)?)?;
+            let (profile, target, choices) = native::from_outbound(&o)
+                .map_err(anyhow::Error::msg)?
+                .context("profile")?;
+            let p = serde_json::to_value(profile)?;
+            let t = &target;
             let entry = field(t, "name")?;
             ensure!(t["rules"] != true && t["inventory"] != true);
-            let mut g = Graph::new(o["selections"].clone());
+            let mut g = Graph::new(json!(choices));
             if let Some(name) = t["provider"].as_str() {
                 for n in provider(root, &p, name)? {
                     g.add(false, n)?;
@@ -245,35 +208,22 @@ impl Route {
                     )?);
                 }
             }
-            return g.finish(entry);
+            let mut route = g.finish(entry)?;
+            route.network = serde_json::from_value(b["network"].clone())?;
+            return Ok(route);
         }
         ensure!(matches!(b["version"].as_u64(), Some(1 | 2)));
         let mut g = Graph::new(Value::Null);
-        for o in items {
-            let tag = field(o, "tag")?;
-            let (group, mut v) = match field(o, "type")? {
-                "mihomo" => (false, o["proxy"].clone()),
-                "mihomo-group" => (true, o["group"].clone()),
-                "selector" => {
-                    if !o["default"].is_null() {
-                        g.choices[tag] = o["default"].clone();
-                    }
-                    (true, json!({"type":"select","proxies":o["outbounds"]}))
-                }
-                "socks" | "http" => {
-                    ensure!(o["tls"].is_null() && o["detour"].is_null());
-                    (
-                        false,
-                        json!({"type":if o["type"]=="http"{"http"}else{"socks5"},"server":o["server"],"port":o["server_port"],"username":o["username"],"password":o["password"]}),
-                    )
-                }
-                _ => bail!("unsupported binding"),
-            };
-            ensure!(v.is_object());
-            v["name"] = json!(tag);
-            g.add(group, v)?;
+        let (nodes, groups) = binding::runtime_parts(json!(items)).map_err(anyhow::Error::msg)?;
+        for n in nodes {
+            g.add(false, n)?;
         }
-        g.finish("account-node")
+        for n in groups {
+            g.add(true, n)?;
+        }
+        let mut route = g.finish("account-node")?;
+        route.network = serde_json::from_value(b["network"].clone())?;
+        Ok(route)
     }
     pub fn config(&self, port: u16, password: &str) -> Result<Value> {
         let mut g = Graph::new(Value::Null);
@@ -283,9 +233,10 @@ impl Route {
         for n in &self.groups {
             g.add(true, n.clone())?;
         }
-        ensure!(g.finish(&self.entry)? == *self);
-        Ok(
-            json!({"port":port,"bind-address":"127.0.0.1","allow-lan":false,"mode":"rule","log-level":"silent","authentication":[format!("gateway:{password}")],"proxies":self.nodes,"proxy-groups":self.groups,"rules":[format!("MATCH,{}",self.entry)]}),
-        )
+        let graph = g.finish(&self.entry)?;
+        ensure!(graph.nodes == self.nodes && graph.groups == self.groups);
+        let mut cfg = json!({"port":port,"bind-address":"127.0.0.1","allow-lan":false,"mode":"rule","log-level":"silent","authentication":[format!("gateway:{password}")],"proxies":self.nodes,"proxy-groups":self.groups,"rules":[format!("MATCH,{}",self.entry)]});
+        self.network.apply(&mut cfg).map_err(anyhow::Error::msg)?;
+        Ok(cfg)
     }
 }

@@ -59,13 +59,17 @@ async fn models(State(app): State<App>, headers: HeaderMap) -> Response {
     if !authorized(&headers, &app.api) {
         return error(StatusCode::UNAUTHORIZED);
     }
-    let data = [
-        "gpt-5.4",
-        "gpt-5.3-codex",
-        "gpt-5.2-codex",
-        "gpt-5.1-codex-max",
-    ]
-    .map(|id| json!({"id":id,"object":"model","owned_by":"openai","created":0}));
+    let policy = app.runtime.policy.read().await;
+    let mut ids = policy.models.keys().collect::<Vec<_>>();
+    ids.sort_by_key(|id| if *id == "gpt-5.4" { 0 } else { 1 });
+    let data = ids
+        .into_iter()
+        .map(|id| {
+            json!({
+                "id":id,"object":"model","owned_by":"openai","created":0
+            })
+        })
+        .collect::<Vec<_>>();
     Json(json!({"object":"list","data":data})).into_response()
 }
 async fn control(
@@ -115,12 +119,24 @@ async fn infer(app: App, h: HeaderMap, b: Bytes, chat: bool) -> Response {
     let Ok(input) = protocol::request(body, chat) else {
         return error(StatusCode::BAD_REQUEST);
     };
-    let model = input["model"].as_str().unwrap().to_owned();
+    let requested_model = input["model"].as_str().unwrap().to_owned();
+    let model = requested_model
+        .rsplit_once('/')
+        .map(|(_, id)| id)
+        .unwrap_or(&requested_model)
+        .to_owned();
+    let session = h
+        .get("x-codex-session-id")
+        .or_else(|| h.get("session-id"))
+        .and_then(|v| v.to_str().ok());
     let s = app.runtime;
-    for lane in s.candidates().await {
+    for lane in s.candidates_for(session, &model).await {
         if !lane.ready().await {
             continue;
         }
+        let Ok(permit) = s.permit(&lane).await else {
+            continue;
+        };
         let Ok(token) = s.token(&lane).await else {
             lane.cool(60);
             continue;
@@ -152,9 +168,13 @@ async fn infer(app: App, h: HeaderMap, b: Bytes, chat: bool) -> Response {
             });
         }
         if stream {
-            return streaming(lane, res, model, chat);
+            s.remember(session, &lane).await;
+            return streaming(lane, permit, res, model, chat);
         }
-        return match collect(res, &model, chat).await {
+        let result = collect(res, &model, chat).await;
+        drop(permit);
+        s.remember(session, &lane).await;
+        return match result {
             Ok(v) => Json(v).into_response(),
             Err(_) => error(StatusCode::BAD_GATEWAY),
         };
@@ -181,9 +201,15 @@ async fn collect(res: reqwest::Response, model: &str, chat: bool) -> Result<Valu
     }
     anyhow::bail!("incomplete response")
 }
-fn streaming(lane: Arc<Lane>, res: reqwest::Response, model: String, chat: bool) -> Response {
+fn streaming(
+    lane: Arc<Lane>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    res: reqwest::Response,
+    model: String,
+    chat: bool,
+) -> Response {
     let output = async_stream::stream! {
-        let _lease = lane;
+        let _lease = (lane,permit);
         let mut events = res.bytes_stream().eventsource();
         let mut translator = protocol::ChatStream::new(model);
         while let Some(Ok(event)) = events.next().await {

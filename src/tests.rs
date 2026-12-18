@@ -196,7 +196,8 @@ async fn record(id: String, log: Log, h: HeaderMap, b: Bytes) -> axum::response:
     Sse::new(events).into_response()
 }
 fn server(r: &Path, ports: BTreeMap<String, u16>, target: u16) -> Arc<Runtime> {
-    let mut s = Runtime::new(r.to_owned(), "missing-engine".into()).unwrap();
+    let engine = std::env::var_os("MIHOMO").expect("MIHOMO must point to the external test engine");
+    let mut s = Runtime::new(r.to_owned(), engine.into()).unwrap();
     s.proxies = ports;
     let url = format!("http://127.0.0.1:{target}");
     s.targets = Targets {
@@ -212,6 +213,10 @@ async fn setup(r: &Path) -> (Arc<Runtime>, Log) {
     let mut ports = BTreeMap::new();
     for id in ids("ABC") {
         ports.insert(id.clone(), mock(id, log.clone()).await);
+    }
+    let raw_ports = ports.clone();
+    for (id, port) in raw_ports {
+        ports.insert(id, tunnel(port).await);
     }
     let trap = listen(Router::new().fallback(|| async { panic!("direct traffic") })).await;
     let s = server(r, ports, trap);

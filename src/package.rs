@@ -1,5 +1,6 @@
+use crate::policy::{Limits, Policy};
 use crate::route::Route;
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
+use crate::upstream::{binding, crypto};
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::{
     Engine,
@@ -10,11 +11,12 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, io::Write, path::Path};
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Member {
+    #[serde(default)]
+    pub limits: Limits,
     pub account: String,
     pub route: Route,
 }
@@ -28,6 +30,8 @@ pub struct Tokens {
 }
 #[derive(Serialize, Deserialize)]
 pub struct Package {
+    #[serde(default)]
+    pub policy: Policy,
     pub incremental: bool,
     pub members: Roster,
     pub seeds: BTreeMap<String, Tokens>,
@@ -107,32 +111,16 @@ pub fn open(root: &Path, bytes: &[u8]) -> Result<Package> {
     Ok(serde_json::from_slice(&clear)?)
 }
 
-fn desktop(root: &Path, file: &str) -> Result<Value> {
-    let raw: Value = serde_json::from_slice(&fs::read(root.join(file))?)?;
-    if raw.get("ciphertext").is_none() {
-        return Ok(raw);
-    }
-    ensure!(raw["algorithm"] == "AES-256-GCM" && raw["version"] == 1);
-    let cipher = Aes256Gcm::new(&key(root, "secure-account-storage.key")?.into());
-    let nonce = STANDARD.decode(field(&raw, "nonce")?)?;
-    ensure!(nonce.len() == 12);
-    let clear = cipher
-        .decrypt(
-            Nonce::from_slice(&nonce),
-            STANDARD.decode(field(&raw, "ciphertext")?)?.as_ref(),
-        )
-        .map_err(|_| anyhow!("desktop key"))?;
-    Ok(serde_json::from_slice(&clear)?)
+fn desktop<T: serde::de::DeserializeOwned>(root: &Path, file: &str) -> Result<T> {
+    crypto::read_account_file_readonly(&root.join(file), &root.join(crypto::KEY_FILE))
+        .map_err(anyhow::Error::msg)
 }
 pub fn asset(root: &Path, id: &str) -> Result<Vec<u8>> {
-    ensure!(id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
-    let encoded = desktop(root, &format!("codex-proxy-assets/{id}.json"))?;
-    let data = STANDARD.decode(encoded.as_str().context("invalid asset")?)?;
-    ensure!(format!("{:x}", Sha256::digest(&data)) == id);
-    Ok(data)
+    crate::upstream::codex_proxy_subscription_parser::native::assets::get(root, id)
+        .map_err(anyhow::Error::msg)
 }
 pub fn export(root: &Path, incremental: bool) -> Result<Package> {
-    let collection = desktop(root, "codex_local_access.json")?;
+    let collection: Value = desktop(root, "codex_local_access.json")?;
     let ids: Vec<String> = serde_json::from_value(collection["accountIds"].clone())?;
     let mut members = Roster::new();
     let mut seeds = BTreeMap::new();
@@ -144,28 +132,43 @@ pub fn export(root: &Path, incremental: bool) -> Result<Package> {
                     .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
                 && !members.contains_key(&id)
         );
-        let v = desktop(root, &format!("codex_accounts/{id}.json"))?;
+        let v: Value = desktop(root, &format!("codex_accounts/{id}.json"))?;
         ensure!(v["id"] == id && v["requires_reauth"] != true && v["openai_api_key"].is_null());
-        let account = field(&v, "account_id")?.to_owned();
-        let binding = field(&v, "egress_proxy_url")?
-            .strip_prefix("cockpit-proxy://")
-            .context("account needs Clash binding")?;
-        let route = Route::extract(
-            root,
-            &serde_json::from_slice(&URL_SAFE_NO_PAD.decode(binding)?)?,
-        )?;
+        let account = v["account_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .context("identity")?;
+        let binding = binding::decode(v["egress_proxy_url"].as_str().context("binding")?)
+            .map_err(anyhow::Error::msg)?;
+        let route = Route::extract(root, &serde_json::to_value(&binding)?)?;
         let tokens = &v["tokens"];
+        let access_token = tokens["access_token"].as_str().context("access token")?;
+        ensure!(!access_token.trim().is_empty());
         seeds.insert(
             id.clone(),
             Tokens {
-                access_token: field(tokens, "access_token")?.into(),
-                refresh_token: field(tokens, "refresh_token")?.into(),
+                access_token: access_token.into(),
+                refresh_token: tokens["refresh_token"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .context("refresh")?,
                 expires: 0,
             },
         );
-        members.insert(id, Member { account, route });
+        let limits = Limits::read(&collection, &id);
+        members.insert(
+            id,
+            Member {
+                account,
+                route,
+                limits,
+            },
+        );
     }
     Ok(Package {
+        policy: Policy::read(root, &collection)?,
         incremental,
         members,
         seeds,

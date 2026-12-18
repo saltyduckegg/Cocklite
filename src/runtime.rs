@@ -1,4 +1,5 @@
 use crate::package::{self, Member, Package, Roster, Tokens, field};
+use crate::policy::Policy;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, Proxy};
@@ -16,7 +17,7 @@ use std::{
 };
 use tokio::{
     process::{Child, Command},
-    sync::{Mutex, RwLock},
+    sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore},
     time::sleep,
 };
 
@@ -52,6 +53,7 @@ pub struct Lane {
     engine: Option<Engine>,
     until: AtomicU64,
     quota: AtomicU64,
+    concurrency: Arc<Semaphore>,
 }
 pub type Pool = Vec<Arc<Lane>>;
 pub struct Runtime {
@@ -60,9 +62,13 @@ pub struct Runtime {
     pub targets: Targets,
     pub pool: RwLock<Pool>,
     pub cursor: AtomicUsize,
+    pub policy: RwLock<Policy>,
+    affinity: Mutex<BTreeMap<String, (String, u64)>>,
     update: Mutex<()>,
     locks: std::sync::Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
-    #[cfg(test)]
+    /// Retained only as fixture metadata; routing is always performed by the
+    /// configured external engine below.
+    #[allow(dead_code)]
     pub proxies: BTreeMap<String, u16>,
 }
 impl Runtime {
@@ -73,9 +79,10 @@ impl Runtime {
             targets: Targets::default(),
             pool: Default::default(),
             cursor: Default::default(),
+            policy: RwLock::new(Policy::default()),
+            affinity: Default::default(),
             update: Default::default(),
             locks: Default::default(),
-            #[cfg(test)]
             proxies: Default::default(),
         };
         s.db()?.execute_batch("CREATE TABLE IF NOT EXISTS secrets(id TEXT PRIMARY KEY,account TEXT NOT NULL,tokens TEXT NOT NULL,generation INTEGER NOT NULL DEFAULT 0);
@@ -109,13 +116,7 @@ impl Runtime {
             serde_yaml::to_string(&cfg)?.as_bytes(),
         )?;
         drop(socket);
-        #[cfg(test)]
-        let test_port = self.proxies.get(id).copied();
-        #[cfg(not(test))]
-        let test_port: Option<u16> = None;
-        let engine = if test_port.is_some() {
-            None
-        } else {
+        let engine = {
             let mut cmd = Command::new(&self.binary);
             cmd.arg("-d")
                 .arg(dir.path())
@@ -152,8 +153,6 @@ impl Runtime {
                 _dir: dir,
             })
         };
-        #[cfg(test)]
-        let port = test_port.unwrap_or(port);
         let proxy = Proxy::all(format!("http://127.0.0.1:{port}"))?.basic_auth("gateway", &pw);
         let client = Client::builder()
             .no_proxy()
@@ -170,6 +169,7 @@ impl Runtime {
             engine,
             until: Default::default(),
             quota: Default::default(),
+            concurrency: Arc::new(Semaphore::new(m.limits.max.max(1))),
         }))
     }
     async fn prepare(&self, next: &Roster) -> Result<Pool> {
@@ -199,6 +199,7 @@ impl Runtime {
     pub async fn change(&self, package: Option<Package>, commit: Option<u64>) -> Result<Value> {
         let _serial = self.update.lock().await;
         let (current, previous, revision) = self.config()?;
+        let package_policy = package.as_ref().map(|p| p.policy.clone());
         let (next, seeds) = if let Some(p) = package {
             let mut next = if p.incremental {
                 current.clone()
@@ -219,29 +220,34 @@ impl Runtime {
         };
         ensure!(expected == revision);
         let lanes = self.prepare(&next).await?;
-        let mut live = self.pool.write().await;
-        let mut db = self.db()?;
-        let tx = db.transaction()?;
-        for (id, m) in &next {
-            if let Some(seed) = seeds.get(id) {
-                Self::reserve(&tx, id, &seed.refresh_token)?;
-                tx.execute(
-                    "INSERT OR IGNORE INTO secrets(id,account,tokens) VALUES(?,?,?)",
-                    params![id, m.account, serde_json::to_string(seed)?],
-                )?;
+        {
+            let mut db = self.db()?;
+            let tx = db.transaction()?;
+            for (id, m) in &next {
+                if let Some(seed) = seeds.get(id) {
+                    Self::reserve(&tx, id, &seed.refresh_token)?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO secrets(id,account,tokens) VALUES(?,?,?)",
+                        params![id, m.account, serde_json::to_string(seed)?],
+                    )?;
+                }
+                ensure!(
+                    tx.query_row("SELECT account FROM secrets WHERE id=?", [id], |r| r
+                        .get::<_, String>(0))?
+                        == m.account,
+                    "identity changed"
+                );
             }
-            ensure!(
-                tx.query_row("SELECT account FROM secrets WHERE id=?", [id], |r| r
-                    .get::<_, String>(0))?
-                    == m.account,
-                "identity changed"
-            );
+            tx.execute(
+                "UPDATE config SET previous=active,active=?,revision=revision+1",
+                [serde_json::to_string(&next)?],
+            )?;
+            tx.commit()?;
         }
-        tx.execute(
-            "UPDATE config SET previous=active,active=?,revision=revision+1",
-            [serde_json::to_string(&next)?],
-        )?;
-        tx.commit()?;
+        if let Some(p) = package_policy {
+            *self.policy.write().await = p;
+        }
+        let mut live = self.pool.write().await;
         *live = lanes;
         Ok(json!({"revision":revision+1,"members":live.len()}))
     }
@@ -265,6 +271,47 @@ impl Runtime {
             pool.rotate_left(self.cursor.fetch_add(1, Ordering::Relaxed) % len);
         }
         pool
+    }
+    pub async fn candidates_for(&self, session: Option<&str>, model: &str) -> Pool {
+        let mut all = self.candidates().await;
+        all.retain(|lane| {
+            !lane.member.limits.paused && !lane.member.limits.excluded.contains(model)
+        });
+        let Some(session) = session.filter(|s| !s.is_empty()) else {
+            return all;
+        };
+        let now = now();
+        if let Some((id, _until)) = self
+            .affinity
+            .lock()
+            .await
+            .get(session)
+            .cloned()
+            .filter(|(_, u)| *u > now)
+        {
+            let mut out = all;
+            out.sort_by_key(|l| if l.id == id { 0 } else { 1 });
+            return out;
+        }
+        all
+    }
+    pub async fn remember(&self, session: Option<&str>, lane: &Lane) {
+        if let Some(s) = session.filter(|s| !s.is_empty()) {
+            let ttl = self.policy.read().await.affinity_ms / 1000;
+            if ttl == 0 {
+                return;
+            }
+            self.affinity
+                .lock()
+                .await
+                .insert(s.to_string(), (lane.id.clone(), now() + ttl.max(1)));
+        }
+    }
+    pub async fn permit(&self, lane: &Arc<Lane>) -> Result<OwnedSemaphorePermit> {
+        lane.concurrency
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow::anyhow!("account concurrency limit"))
     }
     // A renamed desktop file must not reintroduce a previously rotated token
     // under a second local ID. Team members can share a workspace account ID.
@@ -343,6 +390,25 @@ impl Runtime {
         let body: Value = res.json().await?;
         l.quota.store(now(), Ordering::Relaxed);
         let rate = &body["rate_limit"];
+        for (key, floor) in [
+            ("primary_window", l.member.limits.floors[0]),
+            ("secondary_window", l.member.limits.floors[1]),
+        ] {
+            if let Some(used) = rate[key]["used_percent"].as_f64()
+                && (100.0 - used).max(0.0) <= floor as f64
+            {
+                l.cool(
+                    rate[key]["reset_after_seconds"]
+                        .as_u64()
+                        .or_else(|| {
+                            rate[key]["reset_at"]
+                                .as_u64()
+                                .map(|at| at.saturating_sub(now()))
+                        })
+                        .unwrap_or(300),
+                );
+            }
+        }
         if rate["limit_reached"] == true || rate["allowed"] == false {
             l.cool(
                 rate["primary_window"]["reset_after_seconds"]
