@@ -1,0 +1,31 @@
+name: Gateway
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  ubuntu:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: 3
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: bash -n deploy/install.sh
+      - name: Verify independent Mihomo processes with synthetic HTTP exits
+        run: |
+          curl --fail --location --retry 3 https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-linux-amd64-compatible-v1.19.35.gz -o "$RUNNER_TEMP/mihomo.gz"
+          echo "798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f  $RUNNER_TEMP/mihomo.gz" | sha256sum -c
+          gzip -d "$RUNNER_TEMP/mihomo.gz"
+          chmod 755 "$RUNNER_TEMP/mihomo"
+          MIHOMO="$RUNNER_TEMP/mihomo" cargo test --locked real_engines -- --ignored
+      - run: cargo build --release --locked
+      - name: Exercise an isolated SSH deployment and systemd restart
+        env:
+          COCKLITE_RUNNER: ${{ runner.environment }}
+        run: bash tests/ubuntu.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cocklite-ubuntu-x86_64
+          path: target/release/cocklite

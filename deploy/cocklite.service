@@ -1,0 +1,27 @@
+[Unit]
+Description=Cocklite Codex gateway and private Mihomo workers
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=cocklite
+Group=cocklite
+StateDirectory=cocklite
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/cocklite
+UMask=0077
+ExecStart=/usr/local/bin/cocklite --root /var/lib/cocklite serve
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LimitNOFILE=65536
+TasksMax=4096
+
+[Install]
+WantedBy=multi-user.target

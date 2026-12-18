@@ -1,0 +1,11 @@
+{$COCKLITE_DOMAIN} {
+    @api path /v1/models /v1/chat/completions /v1/responses
+    handle @api {
+        reverse_proxy 127.0.0.1:18291 {
+            flush_interval -1
+        }
+    }
+    handle {
+        respond 404
+    }
+}
