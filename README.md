@@ -4,7 +4,7 @@ Windows 端从离线的 Cockpit Tools 数据目录只读生成签名密封包。
 
 ## 先演练
 
-以下命令只使用自动生成的账号、回环端口和临时目录。需要稳定版 Rust（建议 1.90+，Windows 需 MSVC）和 Git。依赖下载与构建可联网；测试不依赖真实订阅或 Codex 凭据。
+以下命令只使用自动生成的账号、回环端口和临时目录。需要稳定版 Rust（建议 1.90+，Windows 需 MSVC）。依赖下载与构建可联网；测试不依赖真实订阅或 Codex 凭据。仓库已包含固定上游提交的必要无头实现切片，fresh clone 不需要 `E:\cockpit`、`COCKPIT_SOURCE` 或其他兄弟目录。
 
 ```powershell
 $work = 'E:\Cocklite-build'

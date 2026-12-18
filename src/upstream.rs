@@ -1,10 +1,14 @@
-//! Headless adapters for the pinned sources selected in build.rs.
+//! Headless adapters for the checked-in sources selected from the pinned
+//! upstream implementation.
 #![allow(dead_code, unused_imports, clippy::all)]
+// Generated once from Cockpit Tools commit d62beb45f1e4376b00e54615595e9ec087fa0d02.
+// The files are intentionally checked in so fresh clones do not need the
+// upstream checkout. See UPSTREAM.md for provenance and the adaptation list.
 pub mod models {
-    include!(concat!(env!("OUT_DIR"), "/models.rs"));
+    include!("upstream_generated/models.rs");
 }
 pub mod crypto {
-    include!(concat!(env!("OUT_DIR"), "/crypto.rs"));
+    include!("upstream_generated/crypto.rs");
     pub fn decode<T: DeserializeOwned>(root: &Path, raw: &str) -> Result<T, String> {
         let envelope = serde_json::from_str(raw).map_err(|_| "asset envelope")?;
         let cipher = Aes256Gcm::new(&read_key(&root.join(KEY_FILE))?.into());
@@ -19,16 +23,16 @@ pub mod oauth {
         pub fn log_info(_: &str) {}
         pub fn log_error(_: &str) {}
     }
-    include!(concat!(env!("OUT_DIR"), "/oauth.rs"));
+    include!("upstream_generated/oauth.rs");
 }
 pub mod codex_proxy_network {
-    include!(concat!(env!("OUT_DIR"), "/network.rs"));
+    include!("upstream_generated/network.rs");
 }
 pub mod binding {
     mod mihomo {
-        include!(concat!(env!("OUT_DIR"), "/mihomo.rs"));
+        include!("upstream_generated/mihomo.rs");
     }
-    include!(concat!(env!("OUT_DIR"), "/binding.rs"));
+    include!("upstream_generated/binding.rs");
 }
 pub mod codex_proxy_subscription_parser {
     pub mod native {
@@ -43,23 +47,23 @@ pub mod codex_proxy_subscription_parser {
                 io::Read,
                 path::{Component, Path},
             };
-            include!(concat!(env!("OUT_DIR"), "/assets.rs"));
+            include!("upstream_generated/assets.rs");
         }
-        include!(concat!(env!("OUT_DIR"), "/profile.rs"));
+        include!("upstream_generated/profile.rs");
     }
 }
 pub mod catalog {
     use serde_json::{Map, Value};
     use std::collections::{HashMap, HashSet};
-    include!(concat!(env!("OUT_DIR"), "/catalog.rs"));
-    pub const EMBEDDED: &str = include_str!(concat!(env!("OUT_DIR"), "/embedded.json"));
+    include!("upstream_generated/catalog.rs");
+    pub const EMBEDDED: &str = include_str!("upstream_generated/embedded.json");
     pub fn valid(v: &Value) -> bool {
         validate_catalog(v).is_ok()
     }
 }
 pub mod quota {
     use serde::{Deserialize, Serialize};
-    include!(concat!(env!("OUT_DIR"), "/quota.rs"));
+    include!("upstream_generated/quota.rs");
     #[derive(Default, Clone, Copy, Serialize)]
     pub struct Usage {
         pub remaining: [Option<i32>; 2],
