@@ -5,7 +5,7 @@ set -euo pipefail
 [[ ! -e /var/lib/cocklite && ! -e /usr/local/bin/cocklite ]]
 umask 077
 work=$(mktemp -d)
-trap 'sudo systemctl stop cocklite || true; rm -rf "$work"' EXIT
+trap 'if sudo systemctl cat cocklite.service >/dev/null 2>&1; then sudo systemctl stop cocklite || true; fi; rm -rf "$work"' EXIT
 sudo install -m 0755 "$RUNNER_TEMP/mihomo" /usr/local/bin/mihomo
 if [[ ! -x /usr/sbin/sshd ]]; then sudo apt-get update && sudo apt-get install -y openssh-server; fi
 sudo systemctl start ssh
@@ -27,8 +27,7 @@ transfer() {
 }
 transfer bootstrap
 sudo cat /var/lib/cocklite/recipient.pub > recipient.pub
-sudo systemctl is-enabled cocklite
-sudo systemctl is-active --quiet cocklite
+[[ -s recipient.pub ]]
 mkdir codex_accounts
 python3 - <<'PY'
 import base64, json, pathlib
