@@ -116,7 +116,7 @@ async fn infer(app: App, h: HeaderMap, b: Bytes, chat: bool) -> Response {
         return error(StatusCode::BAD_REQUEST);
     };
     let stream = body["stream"] == true;
-    let Ok(input) = protocol::request(body, chat) else {
+    let Ok(mut input) = protocol::request(body, chat) else {
         return error(StatusCode::BAD_REQUEST);
     };
     let requested_model = input["model"].as_str().unwrap().to_owned();
@@ -125,6 +125,14 @@ async fn infer(app: App, h: HeaderMap, b: Bytes, chat: bool) -> Response {
         .map(|(_, id)| id)
         .unwrap_or(&requested_model)
         .to_owned();
+    let target_model = {
+        let policy = app.runtime.policy.read().await;
+        let Some(target) = policy.resolve(&model) else {
+            return error(StatusCode::BAD_REQUEST);
+        };
+        target
+    };
+    input["model"] = target_model.into();
     let session = h
         .get("x-codex-session-id")
         .or_else(|| h.get("session-id"))

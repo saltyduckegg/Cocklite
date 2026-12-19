@@ -51,6 +51,13 @@ fn compatible(s: &str) -> bool {
         && !s.contains("audio")
 }
 impl Policy {
+    /// Resolve a client-visible model id to the target allowed by the exported
+    /// Cockpit catalog.  The API must not let callers smuggle an arbitrary
+    /// upstream model through an OpenAI-compatible request.
+    pub fn resolve(&self, id: &str) -> Option<String> {
+        self.models.get(id).cloned()
+    }
+
     pub fn read(root: &Path, settings: &Value) -> Result<Self> {
         let mut ids = Vec::new();
         for name in [
@@ -161,5 +168,17 @@ impl Limits {
             floors,
             excluded,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Policy;
+
+    #[test]
+    fn resolves_only_exported_models() {
+        let policy = Policy::default();
+        assert_eq!(policy.resolve("gpt-5.4").as_deref(), Some("gpt-5.4"));
+        assert!(policy.resolve("arbitrary-upstream-model").is_none());
     }
 }
