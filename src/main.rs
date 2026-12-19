@@ -54,10 +54,12 @@ enum Action {
 }
 #[tokio::main]
 async fn main() {
-    if run(Args::parse()).await.is_err() {
-        eprintln!(
-            "Operation failed. Check private paths, keys, bindings, engine and expected revision."
-        );
+    if let Err(error) = run(Args::parse()).await {
+        // The HTTP control surface intentionally returns a generic error, but
+        // the local CLI is also used by the installer and must leave the
+        // operator enough context to distinguish a bad package from a failed
+        // engine or revision check.
+        eprintln!("Operation failed: {error:#}");
         std::process::exit(1)
     }
 }

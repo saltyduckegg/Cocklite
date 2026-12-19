@@ -27,11 +27,15 @@ transfer() {
 }
 transfer bootstrap
 sudo cat /var/lib/cocklite/recipient.pub > recipient.pub
+sudo systemctl is-enabled cocklite
+sudo systemctl is-active --quiet cocklite
 mkdir codex_accounts
 python3 - <<'PY'
 import base64, json, pathlib
 node = dict(type='http', server='127.0.0.1', port=1)
-binding = dict(version=2, outbounds=[dict(type='mihomo', tag='account-node', proxy=node)])
+binding = dict(version=2, sourceId='synthetic', sourceName='synthetic', itemId='demo',
+               name='account-node', names={'account-node': 'Synthetic node'},
+               outbounds=[dict(type='mihomo', tag='account-node', proxy=node)])
 url = 'cockpit-proxy://' + base64.urlsafe_b64encode(json.dumps(binding).encode()).decode().rstrip('=')
 account = dict(id='demo', account_id='synthetic', tokens=dict(access_token='expired', refresh_token='fake'), egress_proxy_url=url)
 pathlib.Path('codex_accounts/demo.json').write_text(json.dumps(account))
@@ -39,7 +43,10 @@ pathlib.Path('codex_local_access.json').write_text('{"accountIds":["demo"]}')
 PY
 ./cocklite --root . export . members.pack
 transfer deploy recipient.pub members.pack
+sudo systemctl is-enabled cocklite
+sudo systemctl is-active --quiet cocklite
 sudo systemctl restart cocklite
+sudo systemctl is-active --quiet cocklite
 curl --retry 12 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:18081/healthz
 sudo -u cocklite /usr/local/bin/cocklite --root /var/lib/cocklite status | grep -F '"id":"demo"'
 [[ $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18291/v1/models) == 401 ]]

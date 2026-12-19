@@ -35,14 +35,27 @@ sed 's/{$COCKLITE_DOMAIN}/'"$domain"'/g' Caddyfile > site
 install -m 0644 site /etc/caddy/cocklite.caddy
 caddy validate --config /etc/caddy/Caddyfile
 fi
-if ! cmp -s cocklite /usr/local/bin/cocklite || ! cmp -s cocklite.service /etc/systemd/system/cocklite.service; then
+unit=/etc/systemd/system/cocklite.service
+unit_changed=1
+if [[ -f $unit ]] && cmp -s cocklite /usr/local/bin/cocklite && cmp -s cocklite.service "$unit"; then
+    unit_changed=0
+fi
+if (( unit_changed )); then
     install -m 0755 cocklite /usr/local/bin/cocklite.next
     mv -f /usr/local/bin/cocklite.next /usr/local/bin/cocklite
-    install -m 0644 cocklite.service /etc/systemd/system/cocklite.service
+    install -m 0644 cocklite.service "$unit"
     systemctl daemon-reload
-    systemctl restart cocklite
 fi
-systemctl enable --now cocklite
+systemctl enable cocklite
+if systemctl is-active --quiet cocklite; then
+    (( unit_changed )) && systemctl restart cocklite
+else
+    systemctl start cocklite
+fi
+if ! systemctl is-active --quiet cocklite; then
+    journalctl -u cocklite -n 80 --no-pager >&2 || true
+    exit 1
+fi
 if [[ $domain != tunnel ]]; then systemctl reload caddy; fi
 for i in {1..120}; do if cli status >/dev/null 2>&1; then break; fi; sleep 1; done
 file=$(mktemp "$state/incoming.XXXXXX")
