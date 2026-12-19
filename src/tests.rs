@@ -342,6 +342,38 @@ async fn explicit_catalog_controls_models_and_requests() {
 }
 
 #[tokio::test]
+async fn empty_explicit_catalog_returns_no_models_and_rejects_requests() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("cockpit-model-catalog.json"),
+        json!({"models": []}).to_string(),
+    )
+    .unwrap();
+    let s = Arc::new(Runtime::new(tmp.path().to_owned(), "mihomo-not-needed".into()).unwrap());
+    *s.policy.write().await = Policy::read(tmp.path(), &json!({})).unwrap();
+    let base = gateway(s).await;
+
+    let models = client()
+        .get(format!("{base}/models"))
+        .bearer_auth(API)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(models.status(), 200);
+    let body: Value = models.json().await.unwrap();
+    assert_eq!(body["data"].as_array().unwrap().len(), 0);
+
+    let rejected = client()
+        .post(format!("{base}/responses"))
+        .bearer_auth(API)
+        .json(&json!({"model":"gpt-5.4","input":"ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 400);
+}
+
+#[tokio::test]
 #[ignore = "set CADDY_BIN; uses an ephemeral private CA, never installs trust"]
 async fn https_stream() {
     let Some(caddy) = std::env::var_os("CADDY_BIN") else {

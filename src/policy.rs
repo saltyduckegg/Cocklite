@@ -60,6 +60,7 @@ impl Policy {
 
     pub fn read(root: &Path, settings: &Value) -> Result<Self> {
         let mut ids = Vec::new();
+        let mut catalog_found = false;
         for name in [
             "codex-client-models.cache.json",
             "cockpit-model-catalog.json",
@@ -70,6 +71,7 @@ impl Policy {
             if !path.try_exists()? {
                 continue;
             }
+            catalog_found = true;
             ensure!(fs::metadata(&path)?.len() <= 8 << 20);
             let Ok(doc) = serde_json::from_slice::<Value>(&fs::read(path)?) else {
                 continue;
@@ -92,10 +94,10 @@ impl Policy {
         }
         // A discovered catalog is an explicit export roster.  It is authoritative:
         // never make models visible merely because they are in the built-in list.
-        if ids.is_empty() {
-            Ok(Self::from_catalog(settings, ids))
-        } else {
+        if catalog_found {
             Ok(Self::from_catalog_without_fallback(settings, ids))
+        } else {
+            Ok(Self::from_catalog(settings, ids))
         }
     }
     fn from_catalog(c: &Value, mut ids: Vec<String>) -> Self {
@@ -230,5 +232,23 @@ mod tests {
             Some("gpt-explicit")
         );
         assert!(policy.resolve("gpt-5.4").is_none());
+    }
+
+    #[test]
+    fn present_empty_or_invalid_catalog_disables_fallback() {
+        for document in [
+            json!({"models": []}),
+            json!({"models": [{"slug": "gpt-5.4", "supported_in_api": false}]}),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(
+                root.path().join("cockpit-model-catalog.json"),
+                document.to_string(),
+            )
+            .unwrap();
+            let policy = Policy::read(root.path(), &json!({})).unwrap();
+            assert!(policy.models.is_empty());
+            assert!(policy.resolve("gpt-5.4").is_none());
+        }
     }
 }
