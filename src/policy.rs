@@ -90,13 +90,45 @@ impl Policy {
                 break;
             }
         }
-        Ok(Self::from_catalog(settings, ids))
+        // A discovered catalog is an explicit export roster.  It is authoritative:
+        // never make models visible merely because they are in the built-in list.
+        if ids.is_empty() {
+            Ok(Self::from_catalog(settings, ids))
+        } else {
+            Ok(Self::from_catalog_without_fallback(settings, ids))
+        }
     }
     fn from_catalog(c: &Value, mut ids: Vec<String>) -> Self {
         if ids.is_empty() {
             ids.extend(FALLBACK.map(String::from));
         }
         ids.extend(CURRENT.into_iter().chain(LEGACY).map(String::from));
+        let mut models: BTreeMap<_, _> = ids.into_iter().map(|s| (s.clone(), s)).collect();
+        for item in c["modelAliases"].as_array().into_iter().flatten() {
+            if let (Some(alias), Some(source)) =
+                (item["alias"].as_str(), item["sourceModel"].as_str())
+                && valid(alias)
+                && compatible(source)
+            {
+                models.entry(alias.into()).or_insert_with(|| source.into());
+            }
+        }
+        let excluded = c["excludedModels"].as_array();
+        models.retain(|id, target| {
+            !excluded.is_some_and(|xs| xs.iter().any(|v| v == id || v == target.as_str()))
+        });
+        let affinity_ms = if c["sessionAffinity"] == false {
+            0
+        } else {
+            c["sessionAffinityTtlMs"].as_u64().unwrap_or(3600000)
+        };
+        Self {
+            models,
+            affinity_ms,
+        }
+    }
+
+    fn from_catalog_without_fallback(c: &Value, ids: Vec<String>) -> Self {
         let mut models: BTreeMap<_, _> = ids.into_iter().map(|s| (s.clone(), s)).collect();
         for item in c["modelAliases"].as_array().into_iter().flatten() {
             if let (Some(alias), Some(source)) =
@@ -174,11 +206,29 @@ impl Limits {
 #[cfg(test)]
 mod tests {
     use super::Policy;
+    use serde_json::json;
 
     #[test]
     fn resolves_only_exported_models() {
         let policy = Policy::default();
         assert_eq!(policy.resolve("gpt-5.4").as_deref(), Some("gpt-5.4"));
         assert!(policy.resolve("arbitrary-upstream-model").is_none());
+    }
+
+    #[test]
+    fn explicit_catalog_is_authoritative() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("cockpit-model-catalog.json"),
+            json!({"models": [{"slug": "gpt-explicit", "supported_in_api": true}]}).to_string(),
+        )
+        .unwrap();
+        let policy = Policy::read(root.path(), &json!({})).unwrap();
+        assert_eq!(policy.models.keys().collect::<Vec<_>>(), [&"gpt-explicit"]);
+        assert_eq!(
+            policy.resolve("gpt-explicit").as_deref(),
+            Some("gpt-explicit")
+        );
+        assert!(policy.resolve("gpt-5.4").is_none());
     }
 }

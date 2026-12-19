@@ -12,6 +12,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use package::{export, open, seal};
+use policy::Policy;
 use runtime::{Runtime, Targets};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -308,6 +309,36 @@ async fn health_is_independent() {
             code
         );
     }
+}
+
+#[tokio::test]
+async fn explicit_catalog_controls_models_and_requests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Runtime::new(tmp.path().to_owned(), "mihomo-not-needed".into()).unwrap());
+    *s.policy.write().await = Policy {
+        models: BTreeMap::from([("gpt-explicit".into(), "gpt-explicit".into())]),
+        affinity_ms: 0,
+    };
+    let base = gateway(s).await;
+    let models = client()
+        .get(format!("{base}/models"))
+        .bearer_auth(API)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(models.status(), 200);
+    let body: Value = models.json().await.unwrap();
+    assert_eq!(body["data"].as_array().unwrap().len(), 1);
+    assert_eq!(body["data"][0]["id"], "gpt-explicit");
+
+    let rejected = client()
+        .post(format!("{base}/responses"))
+        .bearer_auth(API)
+        .json(&json!({"model":"gpt-5.4","input":"ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 400);
 }
 
 #[tokio::test]
